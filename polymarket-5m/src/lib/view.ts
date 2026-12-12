@@ -1,5 +1,6 @@
 import { ema } from "./math";
 import { twap } from "./model";
+import { POINT_HORIZONS, priceAt, type Horizon, type PointForecast } from "./points";
 import type { SessionCall } from "./sessionCall";
 import type { Candle, Prediction, Session, Tick } from "./types";
 
@@ -15,6 +16,14 @@ export interface View {
   call: SessionCall | null;
   /** early call for the NEXT session, available in the last seconds of this one */
   nextCall: SessionCall | null;
+  /** point forecast made at the session start (3:00, 4:00, 5:00 levels) */
+  points: PointForecast | null;
+  /** re-forecast made at 2:00 (3:00, 4:00, 5:00 levels), shown next to the first */
+  points2: PointForecast | null;
+  /** re-forecast made at 3:00 (4:00, 5:00 levels), shown next to the first */
+  points3: PointForecast | null;
+  /** traded price at the 3:00 and 4:00 marks once they have passed */
+  pointActuals: Partial<Record<Horizon, number>>;
   sigmaMin: number;
   twapNow: number | null;
   /** EMA 9 minus EMA 21 on 1-minute closes */
@@ -32,8 +41,19 @@ export function buildView(args: {
   pred: Prediction | null;
   call: SessionCall | null;
   nextCall: SessionCall | null;
+  points: PointForecast | null;
+  points2: PointForecast | null;
+  points3: PointForecast | null;
 }): View {
-  const { nowMs, session, candles, ticks, lastPx, sigmaMin, pred, call, nextCall } = args;
+  const { nowMs, session, candles, ticks, lastPx, sigmaMin, pred, call, nextCall, points, points2, points3 } = args;
+  const pointActuals: View["pointActuals"] = {};
+  for (const h of POINT_HORIZONS) {
+    if (h === 300) continue; // the close is a TWAP, judged by the track record instead
+    const atMs = (session.start + h) * 1000;
+    if (nowMs < atMs) continue;
+    const p = priceAt(ticks, atMs);
+    if (p != null) pointActuals[h] = p;
+  }
   let momentum: number | null = null;
   let move5: View["move5"] = null;
   if (candles.length > 30 && lastPx != null) {
@@ -50,6 +70,10 @@ export function buildView(args: {
     pred,
     call,
     nextCall,
+    points,
+    points2,
+    points3,
+    pointActuals,
     sigmaMin,
     twapNow: twap(ticks, nowMs - 60_000, nowMs),
     momentum,

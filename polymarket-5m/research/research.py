@@ -84,6 +84,39 @@ def build(c: pd.DataFrame, o: pd.DataFrame) -> pd.DataFrame:
     f["vol_spike"] = vol.rolling(5).mean() / vol.rolling(60).mean().replace(0, np.nan)
     # --- structural: last price vs the open-reference TWAP proxy of this same minute
     f["twap_gap"] = np.log(close / avg) / sig
+    # --- "coach" features: swing levels (support / resistance), rejection wicks at a level, swing structure
+    # Levels use candles up to 3 minutes old so a pivot is confirmed (3 bars each side) before it counts.
+    for w in (60, 240):
+        lvl_hi = high.shift(3).rolling(w).max()
+        lvl_lo = low.shift(3).rolling(w).min()
+        f[f"lvl_hi{w}"] = np.log(close / lvl_hi) / sig          # <= 0; near 0 means at resistance
+        f[f"lvl_lo{w}"] = np.log(close / lvl_lo) / sig          # >= 0; near 0 means at support
+        near_hi = (f[f"lvl_hi{w}"] > -0.5).astype(float)       # within half a sigma of the level
+        near_lo = (f[f"lvl_lo{w}"] < 0.5).astype(float)
+        f[f"near_hi{w}"] = near_hi
+        f[f"near_lo{w}"] = near_lo
+        # rejection candle AT the level: long wick pointing into the level
+        f[f"rej_hi{w}"] = near_hi * f["upper_wick"]             # bearish per the coach
+        f[f"rej_lo{w}"] = near_lo * f["lower_wick"]             # bullish per the coach
+        # how many of the last w candles touched the level (within 0.25 sigma): "tested multiple times"
+        tol = 0.25 * sig * close
+        f[f"touch_hi{w}"] = ((lvl_hi - high) < tol).astype(float).rolling(w).sum() / w
+        f[f"touch_lo{w}"] = ((low - lvl_lo) < tol).astype(float).rolling(w).sum() / w
+    # pivot structure: higher highs / higher lows = +1, lower highs / lower lows = -1
+    piv_hi = high.where(high == high.rolling(7, center=True).max()).shift(3)
+    piv_lo = low.where(low == low.rolling(7, center=True).min()).shift(3)
+    last_hi, last_lo = piv_hi.ffill(), piv_lo.ffill()
+    prev_hi = piv_hi.dropna().shift(1).reindex(piv_hi.index).ffill()
+    prev_lo = piv_lo.dropna().shift(1).reindex(piv_lo.index).ffill()
+    hh = np.sign(last_hi - prev_hi)
+    hl = np.sign(last_lo - prev_lo)
+    f["struct"] = ((hh > 0) & (hl > 0)).astype(float) - ((hh < 0) & (hl < 0)).astype(float)
+    f["piv_hi_gap"] = np.log(close / last_hi) / sig
+    f["piv_lo_gap"] = np.log(close / last_lo) / sig
+    # coach's full rule: with-trend rejection at a level
+    f["coach_long"] = (f["struct"] > 0).astype(float) * f["rej_lo60"]
+    f["coach_short"] = (f["struct"] < 0).astype(float) * f["rej_hi60"]
+    f["coach_signal"] = f["coach_long"] - f["coach_short"]
     # --- time of day
     hour = (f.index % 86400) / 3600
     f["hod_sin"] = np.sin(2 * np.pi * hour / 24)
@@ -146,6 +179,13 @@ FEATURES = [
     "s1", "s2", "s3", "s4", "s5", "s6", "ups6", "ups12", "streak", "sess_r1", "sess_r2",
 ]
 
+# support/resistance levels, rejection wicks at a level, swing structure (from the coach's 5-minute method)
+COACH_FEATURES = [
+    "lvl_hi60", "lvl_lo60", "near_hi60", "near_lo60", "rej_hi60", "rej_lo60", "touch_hi60", "touch_lo60",
+    "lvl_hi240", "lvl_lo240", "near_hi240", "near_lo240", "rej_hi240", "rej_lo240", "touch_hi240", "touch_lo240",
+    "struct", "piv_hi_gap", "piv_lo_gap", "coach_long", "coach_short", "coach_signal",
+]
+
 
 def evaluate(name, y, p):
     pred = (p >= 0.5).astype(int)
@@ -171,11 +211,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--export", default=None, help="write logistic model weights as JSON for the app")
     ap.add_argument("--test-frac", type=float, default=0.3)
+    ap.add_argument("--features", choices=["base", "coach"], default="base",
+                    help="feature set used for the exported model and the calibration table")
     args = ap.parse_args()
+    ALL = FEATURES + COACH_FEATURES
+    EXPORT_FEATURES = FEATURES if args.features == "base" else ALL
 
     c, o = load()
     rows = build(c, o)
-    data = rows.dropna(subset=FEATURES + ["y"])
+    data = rows.dropna(subset=ALL + ["y"])
     data = data[~data["bad"]]
     print(f"sessions: {len(rows)} total, {len(data)} usable; official labels: {(data['label_source'] == 'official').sum()}")
     both = data.dropna(subset=["official_up"])
@@ -198,23 +242,34 @@ def main():
     results.append(evaluate("follow last 5-min return", yte, np.where(test["r5"].values > 0, 0.6, 0.4)))
     results.append(evaluate("fade last 5-min return", yte, np.where(test["r5"].values > 0, 0.4, 0.6)))
     results.append(evaluate("twap gap sign", yte, np.where(test["twap_gap"].values > 0, 0.6, 0.4)))
+    # coach rules as literal mechanical signals
+    results.append(evaluate("coach: swing structure (HH/HL up, LH/LL down)", yte, np.where(test["struct"].values > 0, 0.6, np.where(test["struct"].values < 0, 0.4, 0.5001))))
+    results.append(evaluate("coach: bounce off 60m support / fade 60m resistance", yte, np.where(test["near_lo60"].values > 0, 0.6, np.where(test["near_hi60"].values > 0, 0.4, 0.5001))))
+    results.append(evaluate("coach: rejection wick at 60m level", yte, np.where(test["rej_lo60"].values > test["rej_hi60"].values, 0.6, np.where(test["rej_hi60"].values > test["rej_lo60"].values, 0.4, 0.5001))))
+    results.append(evaluate("coach: with-trend rejection at level", yte, np.where(test["coach_signal"].values > 0, 0.6, np.where(test["coach_signal"].values < 0, 0.4, 0.5001))))
 
-    # --- logistic regression
-    scaler = StandardScaler().fit(train[FEATURES].values)
-    Xtr, Xte = scaler.transform(train[FEATURES].values), scaler.transform(test[FEATURES].values)
-    lr_model = LogisticRegression(C=0.05, max_iter=2000).fit(Xtr, ytr)
-    p_lr = lr_model.predict_proba(Xte)[:, 1]
-    results.append(evaluate("logistic (all features)", yte, p_lr))
+    def fit_set(name, feats):
+        sc = StandardScaler().fit(train[feats].values)
+        m = LogisticRegression(C=0.05, max_iter=2000).fit(sc.transform(train[feats].values), ytr)
+        p = m.predict_proba(sc.transform(test[feats].values))[:, 1]
+        results.append(evaluate(f"logistic ({name})", yte, p))
+        pg = None
+        if lgb is not None:
+            gbm = lgb.LGBMClassifier(
+                n_estimators=400, learning_rate=0.02, num_leaves=15, min_child_samples=200,
+                subsample=0.8, subsample_freq=1, colsample_bytree=0.7, reg_lambda=5.0, verbose=-1,
+            ).fit(train[feats].values, ytr)
+            pg = gbm.predict_proba(test[feats].values)[:, 1]
+            results.append(evaluate(f"lightgbm ({name})", yte, pg))
+        return sc, m, p, pg
 
-    # --- LightGBM
-    p_gb = None
-    if lgb is not None:
-        gbm = lgb.LGBMClassifier(
-            n_estimators=400, learning_rate=0.02, num_leaves=15, min_child_samples=200,
-            subsample=0.8, subsample_freq=1, colsample_bytree=0.7, reg_lambda=5.0, verbose=-1,
-        ).fit(train[FEATURES].values, ytr)
-        p_gb = gbm.predict_proba(test[FEATURES].values)[:, 1]
-        results.append(evaluate("lightgbm (all features)", yte, p_gb))
+    fits = {
+        "base": fit_set("base 37 features", FEATURES),
+        "coach": fit_set("base + coach levels", ALL),
+    }
+    fit_set("coach features only", COACH_FEATURES)
+    scaler, lr_model, p_lr, p_gb = fits[args.features]
+    lr_acc = results[[r["model"] for r in results].index(f"logistic ({'base 37 features' if args.features == 'base' else 'base + coach levels'})")]
 
     print("\n=== out-of-sample results (test period) ===")
     print(pd.DataFrame(results).to_string(index=False))
@@ -222,7 +277,7 @@ def main():
     # --- single-feature screens: which raw ideas carry any signal?
     print("\n=== single-feature logistic fits, test accuracy / AUC ===")
     screen = []
-    for feat in FEATURES:
+    for feat in ALL:
         sc = StandardScaler().fit(train[[feat]].values)
         m = LogisticRegression(C=1.0).fit(sc.transform(train[[feat]].values), ytr)
         p = m.predict_proba(sc.transform(test[[feat]].values))[:, 1]
@@ -231,7 +286,7 @@ def main():
     print(pd.DataFrame(screen, columns=["feature", "acc", "auc", "coef"]).to_string(index=False))
 
     print("\n=== logistic coefficients (standardized) ===")
-    coefs = sorted(zip(FEATURES, lr_model.coef_[0]), key=lambda x: -abs(x[1]))
+    coefs = sorted(zip(EXPORT_FEATURES, lr_model.coef_[0]), key=lambda x: -abs(x[1]))
     for f_, w in coefs[:15]:
         print(f"{f_:>14s} {w:+.4f}")
 
@@ -243,17 +298,17 @@ def main():
 
     if args.export:
         export = {
-            "features": FEATURES,
+            "features": EXPORT_FEATURES,
             "mean": scaler.mean_.tolist(),
             "scale": scaler.scale_.tolist(),
             "coef": lr_model.coef_[0].tolist(),
             "intercept": float(lr_model.intercept_[0]),
             "trained_sessions": int(len(train)),
             "train_until": int(train.index[-1]),
-            "test_accuracy": results[-2 if p_gb is not None else -1]["accuracy"],
-            "test_auc": results[-2 if p_gb is not None else -1]["auc"],
+            "test_accuracy": lr_acc["accuracy"],
+            "test_auc": lr_acc["auc"],
             "fixtures": [
-                {"t0": int(t0), "features": {k: float(test.loc[t0, k]) for k in FEATURES}, "pUp": float(p_lr[i])}
+                {"t0": int(t0), "features": {k: float(test.loc[t0, k]) for k in EXPORT_FEATURES}, "pUp": float(p_lr[i])}
                 for i, t0 in enumerate(test.index[-5:], start=len(test) - 5)
             ],
         }

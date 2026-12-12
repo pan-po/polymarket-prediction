@@ -94,6 +94,10 @@ td:first-child, th:first-child { text-align: left; }
 .tag { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px; background: var(--panel-2); color: var(--muted); }
 .summary { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 10px; font-size: 13px; color: var(--muted); }
 .summary b { color: var(--fg); }
+.pcall { display: inline-block; min-width: 46px; text-align: center; padding: 1px 6px; border-radius: 4px; font-weight: 800; font-size: 12px; letter-spacing: .04em; background: var(--panel-2); }
+.pcall.up { color: var(--up); }
+.pcall.down { color: var(--down); }
+.pcall.flat { color: var(--muted); }
 
 .tv { margin-top: 14px; height: 520px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
 .errbox { background: #3a1512; border: 1px solid var(--down); color: #ffd9d6; border-radius: 8px; padding: 10px 12px; font-size: 13px; margin-bottom: 12px; }

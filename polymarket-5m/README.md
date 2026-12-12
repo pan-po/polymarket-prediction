@@ -54,7 +54,9 @@ Polymarket resolves each window on Chainlink's 60-second TWAP of BTC/USD at the 
 | Last price vs the open reference (sign only) | 56.6% |
 | Logistic model, all features | 56.4% overall, 60.8% on its more confident half, 64.4% on its top 20% |
 
-Previous-session outcomes, streaks, 5 to 60 minute momentum, RSI and time of day carry no usable signal. Candle wicks carry a little. Almost all of the edge is structural: the open reference is the average of the minute before the start, so when the price finished that minute above its own average, Up starts ahead.
+Previous-session outcomes, streaks, 5 to 60 minute momentum, RSI and time of day carry no usable signal.
+
+Tested 2026-12-11 after a coaching video on 5-minute price action: support/resistance levels (60 and 240 minute swing highs and lows), rejection wicks at a level, level touch counts, and swing structure (higher highs/higher lows). As mechanical rules each scored 48.4% to 48.7% out of sample, below the 48.5% Up base rate. Added to the logistic model they moved overall accuracy by +0.2 points and lowered the top-20% tier by 0.7 points. They stay in `research.py` under `COACH_FEATURES` for reference but are not in the exported model (`--features coach` exports them). Candle wicks carry a little. Almost all of the edge is structural: the open reference is the average of the minute before the start, so when the price finished that minute above its own average, Up starts ahead.
 
 ### Against Polymarket's own price (`research/backtest_market.py`)
 
