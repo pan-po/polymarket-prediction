@@ -1,5 +1,5 @@
 import { fmtUsd, pad, pct, signed } from "@/lib/format";
-import type { Horizon, PointForecast } from "@/lib/points";
+import { FORECAST_MARKS, markTitle, type Horizon, type PointForecast } from "@/lib/points";
 import type { View } from "@/lib/view";
 
 const mmss = (sec: number) => `${pad(Math.floor(sec / 60))}:${pad(Math.floor(sec % 60))}`;
@@ -67,10 +67,10 @@ function Forecast({ title, f, open, actuals }: { title: string; f: PointForecast
 
 export function PointsPanel({ view }: { view: View | null }) {
   const elapsed = view ? 300 - view.R : 0;
-  const open = view?.points?.open ?? view?.points2?.open ?? view?.points3?.open ?? view?.pred?.open ?? null;
+  const open = FORECAST_MARKS.map((m) => view?.forecasts[m]?.open).find((o) => o != null) ?? view?.pred?.open ?? null;
   return (
     <div className="panel">
-      <h2>Point forecasts (3:00 · 4:00 · 5:00, re-forecast at 2:00 and 3:00)</h2>
+      <h2>Point forecasts (3:00 · 4:00 · 5:00, re-forecast at 1:00, 2:00 and 3:00)</h2>
       {!view || open == null ? (
         <div className="note" style={{ marginTop: 0 }}>Waiting for the open reference</div>
       ) : (
@@ -80,31 +80,18 @@ export function PointsPanel({ view }: { view: View | null }) {
             price is expected above the open, DOWN below it, with the expected level ± 1σ. The 5:00 row is the close TWAP
             that resolves the market. A dim call under 53% is a coin flip.
           </div>
-          {view.points ? (
-            <Forecast title="Start forecast" f={view.points} open={open} actuals={view.pointActuals} />
-          ) : (
-            <div className="note">
-              {elapsed < 180 ? "Start forecast locks a few seconds after the open" : "No start forecast this session (page opened after 3:00)"}
-            </div>
-          )}
-          {view.points2 ? (
-            <Forecast title="2:00 re-forecast" f={view.points2} open={open} actuals={view.pointActuals} />
-          ) : (
-            <div className="note">
-              {elapsed < 120
-                ? `2:00 re-forecast of the 3:00, 4:00 and 5:00 levels in ${mmss(120 - elapsed)}`
-                : "No 2:00 re-forecast this session (page opened after 3:00)"}
-            </div>
-          )}
-          {view.points3 ? (
-            <Forecast title="3:00 re-forecast" f={view.points3} open={open} actuals={view.pointActuals} />
-          ) : (
-            <div className="note">
-              {elapsed < 180
-                ? `3:00 re-forecast of the 4:00 and 5:00 levels in ${mmss(180 - elapsed)}`
-                : "No 3:00 re-forecast this session (page opened after 4:00)"}
-            </div>
-          )}
+          {FORECAST_MARKS.map((m) => {
+            const f = view.forecasts[m];
+            if (f) return <Forecast key={m} title={markTitle(m)} f={f} open={open} actuals={view.pointActuals} />;
+            const wait = m - elapsed;
+            return (
+              <div key={m} className="note">
+                {m === 0
+                  ? elapsed < 180 ? "Start forecast locks a few seconds after the open" : "No start forecast this session (page opened after 3:00)"
+                  : wait > 0 ? `${markTitle(m)} in ${mmss(wait)}` : `No ${markTitle(m)} this session (page opened later)`}
+              </div>
+            );
+          })}
         </>
       )}
     </div>

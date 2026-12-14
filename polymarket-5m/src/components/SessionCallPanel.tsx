@@ -1,6 +1,7 @@
 import { pct } from "@/lib/format";
 import { takerFee } from "@/lib/model";
 import type { SessionModel } from "@/lib/sessionCall";
+import { MIN_EDGE } from "@/lib/trackStats";
 import type { Book } from "@/lib/types";
 import type { View } from "@/lib/view";
 
@@ -52,25 +53,7 @@ function tier(pUp: number): { label: string; hint: string } {
   return { label: "coin flip", hint: "this bucket was right about 50% of the time in testing, skip it" };
 }
 
-function EarlyCall({ view, nextUpMid }: { view: View; nextUpMid: number | null }) {
-  const nc = view.nextCall;
-  if (!nc) return null;
-  const side = nc.pUp >= 0.5 ? "UP" : "DOWN";
-  const pSide = nc.pUp >= 0.5 ? nc.pUp : 1 - nc.pUp;
-  const t = tier(nc.pUp);
-  const mid = nextUpMid == null ? null : side === "UP" ? nextUpMid : 1 - nextUpMid;
-  const cost = mid == null ? null : mid + 0.01;
-  const edge = cost == null ? null : pSide - cost - takerFee(cost);
-  return (
-    <div className={`edge ${t.label === "coin flip" ? "bad" : edge != null && edge > 0.04 ? "good" : "meh"}`} style={{ marginTop: 10 }}>
-      Next session, {Math.ceil(view.R)}s to start: {t.label === "coin flip" ? "SKIP" : side} {pct(pSide)} ({t.label})
-      {cost != null ? ` · next ${side} trades near ${cost.toFixed(2)} → ${edge! >= 0 ? "+" : ""}${(edge! * 100).toFixed(0)}¢ after fee` : ""}
-      . Preliminary: the last candle is still forming.
-    </div>
-  );
-}
-
-export function SessionCallPanel({ view, book, model, nextUpMid }: { view: View | null; book: Book | null; model: SessionModel; nextUpMid: number | null }) {
+export function SessionCallPanel({ view, book, model }: { view: View | null; book: Book | null; model: SessionModel }) {
   const call = view?.call ?? null;
   if (!call) {
     return (
@@ -78,7 +61,6 @@ export function SessionCallPanel({ view, book, model, nextUpMid }: { view: View 
         <h2>Session call (locked at start)</h2>
         <div className="side flat">…</div>
         <div className="conf">{view ? "Computing from the last 12 hours of candles" : "Waiting for data"}</div>
-        {view && <EarlyCall view={view} nextUpMid={nextUpMid} />}
       </div>
     );
   }
@@ -105,10 +87,10 @@ export function SessionCallPanel({ view, book, model, nextUpMid }: { view: View 
         <div className="d" />
       </div>
       {view!.R > 240 ? (
-        <div className={`edge ${edge == null ? "meh" : edge > 0.04 ? "good" : edge > 0 ? "meh" : "bad"}`}>
+        <div className={`edge ${edge == null ? "meh" : edge >= MIN_EDGE ? "good" : edge > 0 ? "meh" : "bad"}`}>
           {edge == null
             ? "Polymarket ask not available yet"
-            : `${side} ask ${ask!.toFixed(2)} vs call ${pSide.toFixed(2)}: ${edge >= 0 ? "+" : ""}${(edge * 100).toFixed(0)}¢ per share after fee`}
+            : `${side} ask ${ask!.toFixed(2)} vs call ${pSide.toFixed(2)}: ${edge >= 0 ? "+" : ""}${(edge * 100).toFixed(0)}¢ per share after fee${edge < MIN_EDGE ? ` · SKIP, the edge is under ${MIN_EDGE * 100}¢` : ""}`}
         </div>
       ) : (
         <div className="edge meh">Made at the start. The market has moved on since; see the live odds below.</div>
@@ -117,7 +99,6 @@ export function SessionCallPanel({ view, book, model, nextUpMid }: { view: View 
         Why: {call.drivers.slice(0, 3).map((d) => `${LABELS[d.feature] ?? d.feature} (${d.contribution >= 0 ? "up" : "down"})`).join(", ")}.
         Model trained on {model.trained_sessions.toLocaleString()} sessions, {pct(model.test_accuracy)} out-of-sample accuracy overall.
       </div>
-      {view && <EarlyCall view={view} nextUpMid={nextUpMid} />}
     </div>
   );
 }

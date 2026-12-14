@@ -1,7 +1,8 @@
 "use client";
 import { useEffect, useState } from "react";
 import { pct, utcHM } from "@/lib/format";
-import type { CallRecord, TierStats, TrackEntry, TrackSummary } from "@/lib/trackStats";
+import { FORECAST_MARKS, markTitle, type Horizon } from "@/lib/points";
+import { closeP, MIN_EDGE, type CallRecord, type MarkStats, type TierStats, type TrackEntry, type TrackSummary } from "@/lib/trackStats";
 
 interface LogResponse {
   summary: TrackSummary;
@@ -19,6 +20,64 @@ const hitMark = (c: CallRecord | null, y: "Up" | "Down" | null) => {
   return (c.pUp >= 0.5 ? "Up" : "Down") === y ? <span className="up">✓</span> : <span className="down">✗</span>;
 };
 
+const TIER_LABEL: Record<TierStats["tier"], string> = {
+  all: "all",
+  edge: `trade rule: not a coin flip and edge ≥ ${MIN_EDGE * 100}¢`,
+  strong: "strong",
+  moderate: "moderate",
+  "coin flip": "coin flip",
+};
+
+const markHit = (p: number | null, y: "Up" | "Down" | null) => {
+  if (p == null) return "--";
+  const side = p >= 0.5 ? "Up" : "Down";
+  return (
+    <span className={y == null ? "" : side === y ? "up" : "down"} title={`${side} ${pct(p >= 0.5 ? p : 1 - p)} that the close ends ${side === "Up" ? "above" : "below"} the open`}>
+      {side} {pct(p >= 0.5 ? p : 1 - p)}
+    </span>
+  );
+};
+
+const dollars = (v: number | undefined) => (v == null ? "--" : `$${v.toFixed(0)}`);
+
+function ForecastTable({ rows, sessions }: { rows: MarkStats[]; sessions: number }) {
+  const best = (pick: (r: MarkStats) => number | null | undefined) => {
+    const vals = rows.map(pick).filter((v): v is number => v != null);
+    return vals.length ? Math.min(...vals) : null;
+  };
+  const bestBrier = best((r) => r.brier);
+  const bestMae = ([180, 240, 300] as Horizon[]).map((h) => best((r) => r.mae[h]));
+  return (
+    <div style={{ minWidth: 0 }}>
+      <h2>Which forecast is more correct? ({sessions} sessions with all four)</h2>
+      <div className="tbl">
+        <table>
+          <thead>
+            <tr><th>Forecast</th><th>5:00 side right</th><th>Accuracy</th><th>Brier</th><th>3:00 miss</th><th>4:00 miss</th><th>5:00 miss</th></tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.mark}>
+                <td>{markTitle(r.mark)}</td>
+                <td className="num">{r.n ? `${r.hits} / ${r.n}` : "--"}</td>
+                <td className={`num ${r.accuracy == null ? "" : r.accuracy >= 0.55 ? "up" : r.accuracy < 0.5 ? "down" : ""}`}>{r.accuracy == null ? "--" : pct(r.accuracy)}</td>
+                <td className={`num ${r.brier != null && r.brier === bestBrier ? "up" : ""}`}>{r.brier == null ? "--" : r.brier.toFixed(3)}</td>
+                {([180, 240, 300] as Horizon[]).map((h, i) => (
+                  <td key={h} className={`num ${r.mae[h] != null && r.mae[h] === bestMae[i] ? "up" : ""}`}>{dollars(r.mae[h])}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="note">
+        Brier is the squared error of the 5:00 probability (0.250 is a coin flip, lower is better). Miss is the average
+        distance in dollars between the predicted and the real level; the 3:00 forecast has no 3:00 level to miss. Green is the best in its column.
+      </div>
+    </div>
+  );
+}
+
 function StatsTable({ title, rows }: { title: string; rows: TierStats[] }) {
   return (
     <div style={{ minWidth: 0 }}>
@@ -31,7 +90,7 @@ function StatsTable({ title, rows }: { title: string; rows: TierStats[] }) {
           <tbody>
             {rows.map((r) => (
               <tr key={r.tier}>
-                <td>{r.tier}</td>
+                <td>{TIER_LABEL[r.tier]}</td>
                 <td className="num">{r.n}</td>
                 <td className="num">{r.hits}</td>
                 <td className={`num ${r.accuracy == null ? "" : r.accuracy >= 0.55 ? "up" : r.accuracy < 0.5 ? "down" : ""}`}>{r.accuracy == null ? "--" : pct(r.accuracy)}</td>
@@ -96,15 +155,17 @@ export function TrackRecordPanel() {
       </div>
       {s && (
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(420px, 1fr))", gap: 14, marginBottom: 14 }}>
-          <StatsTable title="Early call (seconds before the start)" rows={s.pre} />
           <StatsTable title="Locked call (seconds after the start)" rows={s.call} />
+          <ForecastTable rows={s.forecasts} sessions={s.forecastSessions} />
         </div>
       )}
       <div className="tbl">
         <table>
           <thead>
             <tr>
-              <th>Session (UTC)</th><th>Early call</th><th>Ask then</th><th>Hit</th><th>Start call</th><th>Ask then</th><th>Hit</th><th>Result</th>
+              <th>Session (UTC)</th><th>Call</th><th>Ask then</th><th>Hit</th>
+              {FORECAST_MARKS.map((m) => <th key={m}>{m === 0 ? "Start 5:00" : `${m / 60}:00 → 5:00`}</th>)}
+              <th>Result</th>
             </tr>
           </thead>
           <tbody>
@@ -113,12 +174,10 @@ export function TrackRecordPanel() {
               return (
                 <tr key={e.start}>
                   <td>{utcHM(e.start)}–{utcHM(e.start + 300)} <span className="tag">{new Date(e.start * 1000).toISOString().slice(5, 10)}</span></td>
-                  <td className="num">{callText(e.pre)}</td>
-                  <td className="num">{askText(e.pre)}</td>
-                  <td>{hitMark(e.pre, y)}</td>
                   <td className="num">{callText(e.call)}</td>
                   <td className="num">{askText(e.call)}</td>
                   <td>{hitMark(e.call, y)}</td>
+                  {FORECAST_MARKS.map((m) => <td key={m} className="num">{markHit(closeP(e.fc?.marks[m]), y)}</td>)}
                   <td className={y === "Up" ? "up" : y === "Down" ? "down" : ""}>
                     {y ?? "pending"} {y && <span className="tag">{e.result ? "official" : "proxy"}</span>}
                   </td>

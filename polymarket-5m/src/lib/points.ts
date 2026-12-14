@@ -1,5 +1,5 @@
 // Point (price level) forecasts for fixed moments inside a session: 3:00, 4:00 and the
-// 5:00 close. Made once at the start, then again at 2:00 and 3:00 without replacing the first.
+// 5:00 close. Made once at the start, then again at 1:00, 2:00 and 3:00 without replacing the first.
 import { clamp, normCdf, normInv } from "./math";
 import type { Tick } from "./types";
 
@@ -71,6 +71,41 @@ export function pointForecast(input: PointForecastInput): PointForecast {
     targets.push({ at, mean, sd, pAbove: clamp(normCdf((mean - open) / sd), 0.01, 0.99) });
   }
   return { madeAt: elapsed, px, open, driftPerSec: drift, pUp, targets };
+}
+
+/** Seconds into the session when a forecast is made: 0 is the start forecast, the rest re-forecast. */
+export const FORECAST_MARKS = [0, 60, 120, 180] as const;
+export type Mark = (typeof FORECAST_MARKS)[number];
+export type ForecastSet = Partial<Record<Mark, PointForecast>>;
+
+export const markTitle = (m: Mark) => (m === 0 ? "Start forecast" : `${m / 60}:00 re-forecast`);
+
+/**
+ * The forecast that should be made now, if any. The start forecast waits a few seconds for the
+ * session call (after 10 s it goes ahead without drift); each re-forecast has a one-minute window.
+ * `maxLate` closes every window that many seconds after its mark, for the tracker, so a restart
+ * mid-session never records a forecast that was made well after its moment.
+ */
+export function dueMark(elapsed: number, set: ForecastSet, haveCall: boolean, maxLate = Infinity): Mark | null {
+  for (const m of FORECAST_MARKS) {
+    if (set[m] || elapsed >= m + maxLate) continue;
+    if (m === 0) {
+      if (elapsed >= 3 && elapsed < 180 && (haveCall || elapsed >= 10)) return m;
+    } else if (elapsed >= m && elapsed < m + 60) return m;
+  }
+  return null;
+}
+
+/** The start forecast takes its drift from the session call; every re-forecast carries that drift forward. */
+export function makeForecast(
+  m: Mark,
+  set: ForecastSet,
+  i: { px: number; open: number; sigmaMin: number; elapsed: number; pUp: number | null },
+): PointForecast {
+  const { px, open, sigmaMin, elapsed } = i;
+  return m === 0
+    ? pointForecast({ px, open, sigmaMin, elapsed, pUp: i.pUp })
+    : pointForecast({ px, open, sigmaMin, elapsed, driftPerSec: set[0]?.driftPerSec ?? 0 });
 }
 
 /** Last traded price at or before `atMs`, when a tick exists within 15 s before it. */

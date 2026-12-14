@@ -44,6 +44,9 @@ function emaLast(xs: number[], span: number): number {
  * ascending 1-minute candles that include the candle at time t0-60 and at
  * least 700 minutes before it. Returns null when history is insufficient.
  */
+/** True when the candle that closes at `t0` is present; without it the features would be forward-filled from stale data. */
+export const hasLastCandle = (candles: Candle[], t0: number) => candles.some((c) => c.time === t0 - 60);
+
 export function sessionFeatures(candles: Candle[], t0: number): SessionFeatures | null {
   const byTime = new Map<number, Candle>();
   for (const c of candles) byTime.set(c.time, c);

@@ -71,3 +71,23 @@ describe("priceAt", () => {
     expect(priceAt([], 500)).toBeNull();
   });
 });
+
+describe("forecast schedule", () => {
+  it("waits for the call, then re-forecasts once at 1:00, 2:00 and 3:00", async () => {
+    const { dueMark } = await import("./points");
+    expect(dueMark(1, {}, true)).toBeNull();
+    expect(dueMark(4, {}, false)).toBeNull();
+    expect(dueMark(4, {}, true)).toBe(0);
+    expect(dueMark(11, {}, false)).toBe(0); // no call after 10 s: forecast without drift
+    const f = pointForecast({ px: 1, open: 1, sigmaMin: 0.001, elapsed: 4 });
+    expect(dueMark(30, { 0: f }, true)).toBeNull();
+    expect(dueMark(61, { 0: f }, true)).toBe(60);
+    expect(dueMark(61, { 0: f, 60: f }, true)).toBeNull();
+    expect(dueMark(125, { 0: f, 60: f }, true)).toBe(120);
+    expect(dueMark(185, { 0: f, 60: f, 120: f }, true)).toBe(180);
+    expect(dueMark(245, { 0: f, 60: f, 120: f }, true)).toBeNull(); // the 3:00 window has closed
+    // the tracker refuses forecasts made long after their mark, but still reaches the later marks
+    expect(dueMark(75, {}, false, 25)).toBe(60);
+    expect(dueMark(95, {}, false, 25)).toBeNull();
+  });
+});

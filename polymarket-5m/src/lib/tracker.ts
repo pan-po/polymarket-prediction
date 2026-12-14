@@ -1,19 +1,21 @@
 // Server-side session tracker. Runs inside the Next.js server (see src/instrumentation.ts)
-// and records, for every 5-minute session, the early call, the start call, the Polymarket
-// prices at those moments, and the result. Data lives in data/track.json.
+// and records, for every 5-minute session, the locked call, the Polymarket prices at that
+// moment, the point forecasts (start, 1:00, 2:00, 3:00) with what the price then did, and
+// the result. Data lives in data/track.json.
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { sessionCall, sessionFeatures, type SessionModel } from "./sessionCall";
+import { calcSigma, openRef, twap } from "./model";
+import { dueMark, makeForecast, priceAt } from "./points";
+import { hasLastCandle, sessionCall, sessionFeatures, type SessionModel } from "./sessionCall";
 import sessionModel from "./sessionModel.json";
 import { slugFor } from "./session";
 import type { CallRecord, TrackEntry } from "./trackStats";
-import { fetchBook, fetchCandles, fetchMarket } from "./upstream";
-import type { Candle } from "./types";
+import { fetchBook, fetchCandles, fetchMarket, fetchTrades } from "./upstream";
+import type { Candle, Tick } from "./types";
 
 const MODEL = sessionModel as unknown as SessionModel;
 const DATA_DIR = path.join(process.cwd(), "data");
 const FILE = path.join(DATA_DIR, "track.json");
-const PRE_SECONDS = 8; // early call this many seconds before the start
 const CALL_SECONDS = 3; // locked call this many seconds after the start
 const MAX_ENTRIES = 5000;
 
@@ -23,6 +25,10 @@ interface TrackerState {
   running: boolean;
   attempts?: Record<string, number>;
   lastResolve?: number;
+  ticks?: Tick[];
+  ticksAt?: number;
+  candles?: Candle[];
+  candlesAt?: number;
 }
 
 const g = globalThis as unknown as { __pm5mTracker?: TrackerState };
@@ -60,7 +66,7 @@ export async function getEntries(): Promise<TrackEntry[]> {
 function entryFor(entries: TrackEntry[], start: number): TrackEntry {
   let e = entries.find((x) => x.start === start);
   if (!e) {
-    e = { start, slug: slugFor(start), pre: null, call: null, proxyResult: null, result: null, resolvedAt: null };
+    e = { start, slug: slugFor(start), call: null, proxyResult: null, result: null, resolvedAt: null };
     entries.push(e);
     if (entries.length > MAX_ENTRIES) entries.splice(0, entries.length - MAX_ENTRIES);
   }
@@ -68,7 +74,8 @@ function entryFor(entries: TrackEntry[], start: number): TrackEntry {
 }
 
 async function makeCall(candles: Candle[], start: number): Promise<CallRecord | null> {
-  const f = sessionFeatures(candles, start);
+  // the candle that closes at the start must be in; otherwise the features would be forward-filled from stale data
+  const f = hasLastCandle(candles, start) ? sessionFeatures(candles, start) : null;
   if (!f) return null;
   const { pUp } = sessionCall(f, MODEL);
   const rec: CallRecord = { at: Date.now(), pUp, upBid: null, upAsk: null, downBid: null, downAsk: null };
@@ -91,11 +98,46 @@ function log(msg: string) {
 const avg = (c: Candle) => (c.open + c.high + c.low + c.close) / 4;
 
 const MAX_ATTEMPTS = 4;
+const MAX_LATE = 25; // a forecast made more than this many seconds after its mark is not recorded
+const CALL_ATTEMPTS = 15; // the locked call retries until its candle is in, at one try per second
 
 function attempts(key: string): number {
   const s = state();
   s.attempts ??= {};
   return (s.attempts[key] = (s.attempts[key] ?? 0) + 1);
+}
+
+/** Own tick buffer from Coinbase's recent trades, polled every 2 s, so the tracker works with no browser open. */
+async function refreshTicks(nowMs: number): Promise<Tick[]> {
+  const s = state();
+  const ticks = (s.ticks ??= []);
+  if (nowMs - (s.ticksAt ?? 0) < 2000) return ticks;
+  s.ticksAt = nowMs;
+  try {
+    const lastT = ticks.length ? ticks[ticks.length - 1].t : 0;
+    for (const t of await fetchTrades()) if (t.t > lastT) ticks.push(t);
+    const cut = nowMs - 15 * 60_000;
+    let i = 0;
+    while (i < ticks.length && ticks[i].t < cut) i++;
+    if (i) ticks.splice(0, i);
+  } catch (e) {
+    log(`trades fetch failed: ${(e as Error).message}`);
+  }
+  return ticks;
+}
+
+/** Recent 1-minute candles for volatility and the open fallback, refreshed every 20 s. */
+async function recentCandles(nowMs: number): Promise<Candle[]> {
+  const s = state();
+  if (!s.candles || nowMs - (s.candlesAt ?? 0) >= 20_000) {
+    s.candlesAt = nowMs;
+    try {
+      s.candles = await fetchCandles(150);
+    } catch (e) {
+      log(`candles fetch failed: ${(e as Error).message}`);
+    }
+  }
+  return s.candles ?? [];
 }
 
 async function tick() {
@@ -108,25 +150,48 @@ async function tick() {
   const toNext = next - nowS;
   let dirty = false;
 
-  // 1. early call for the next session, from PRE_SECONDS before the start until the start
-  if (toNext <= PRE_SECONDS) {
-    const e = entryFor(entries, next);
-    if (!e.pre && attempts(`pre:${next}`) <= MAX_ATTEMPTS) {
-      e.pre = await makeCall(await fetchCandles(900), next);
-      if (e.pre) {
-        log(`early call ${e.slug}: P(Up)=${e.pre.pUp.toFixed(3)} upAsk=${e.pre.upAsk} downAsk=${e.pre.downAsk}`);
+  // 1. locked call, from CALL_SECONDS after the start (retried for up to 20 s so the recorded ask is still the opening price)
+  if (into >= CALL_SECONDS && into < 20) {
+    const e = entryFor(entries, cur);
+    if (!e.call && attempts(`call:${cur}`) <= CALL_ATTEMPTS) {
+      e.call = await makeCall(await fetchCandles(900), cur);
+      if (e.call) {
+        log(`start call ${e.slug}: P(Up)=${e.call.pUp.toFixed(3)} upAsk=${e.call.upAsk} downAsk=${e.call.downAsk}`);
         dirty = true;
       }
     }
   }
 
-  // 2. locked call, from CALL_SECONDS after the start (retried for up to 20 s so the recorded ask is still the opening price)
-  if (into >= CALL_SECONDS && into < 20) {
+  // 2. point forecasts for the running session (start, 1:00, 2:00, 3:00) and what the price then did
+  const ticks = await refreshTicks(nowMs);
+  if (into >= 3 && ticks.length) {
     const e = entryFor(entries, cur);
-    if (!e.call && attempts(`call:${cur}`) <= MAX_ATTEMPTS) {
-      e.call = await makeCall(await fetchCandles(900), cur);
-      if (e.call) {
-        log(`start call ${e.slug}: P(Up)=${e.call.pUp.toFixed(3)} upAsk=${e.call.upAsk} downAsk=${e.call.downAsk}`);
+    const fc = (e.fc ??= { marks: {}, actual: {} });
+    const lastPx = ticks[ticks.length - 1].p;
+    const candles = await recentCandles(nowMs);
+    const open = openRef(candles, ticks, cur);
+    for (let m = dueMark(into, fc.marks, !!e.call, MAX_LATE); m != null && open; m = dueMark(into, fc.marks, !!e.call, MAX_LATE)) {
+      fc.marks[m] = makeForecast(m, fc.marks, { px: lastPx, open: open.v, sigmaMin: calcSigma(candles), elapsed: into, pUp: e.call?.pUp ?? null });
+      log(`forecast ${e.slug} @${m}s: px=${lastPx} open=${open.v.toFixed(2)}${open.approx ? " (approx)" : ""}`);
+      dirty = true;
+    }
+    for (const h of [180, 240] as const) {
+      if (into >= h && fc.actual[h] == null) {
+        const p = priceAt(ticks, (cur + h) * 1000);
+        if (p != null) {
+          fc.actual[h] = p;
+          dirty = true;
+        }
+      }
+    }
+  }
+  // the previous session's close reference is the 4:00-5:00 TWAP
+  if (into >= 2) {
+    const prev = entries.find((x) => x.start === cur - 300);
+    if (prev?.fc && prev.fc.actual[300] == null && attempts(`close:${prev.start}`) <= MAX_ATTEMPTS) {
+      const v = twap(ticks, (prev.start + 240) * 1000, (prev.start + 300) * 1000);
+      if (v != null) {
+        prev.fc.actual[300] = v;
         dirty = true;
       }
     }
